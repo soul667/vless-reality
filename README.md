@@ -51,6 +51,52 @@ smux:
 
 把配置传到 Windows 后，在 Clash Verge Rev 的“配置”页面导入 `mihomo.yaml`，选择该配置并开启系统代理；需要代理全部应用时再开启 TUN 模式。
 
+### 方法一：导出文件后导入（推荐）
+
+在服务器执行：
+
+```bash
+./reality export
+```
+
+文件会复制到权限为 `0700/0600` 的 `export/` 目录：
+
+```text
+export/mihomo.yaml
+export/proxy.yaml
+export/vless-uri.txt
+```
+
+使用 SCP、SFTP 或 VS Code Remote SSH 将 `mihomo.yaml` 传到 Windows。在 Clash Verge Rev 中进入“配置/Profiles”，选择“新建/导入本地配置”，导入该文件并设为当前配置。`proxy.yaml` 只是节点片段，适合合并进已有配置，不能代替完整配置直接运行。
+
+### 方法二：通过本机静态 URL 导入
+
+服务器执行：
+
+```bash
+./reality serve
+```
+
+静态容器只读挂载 `data/client/`，默认仅监听服务器的 `127.0.0.1:8088`。在 Windows PowerShell 保持下面的 SSH 隧道运行：
+
+```powershell
+ssh -N -L 8088:127.0.0.1:8088 用户名@服务器公网IP
+```
+
+然后在 Clash Verge Rev 中新建 URL 配置，填写：
+
+```text
+http://127.0.0.1:8088/mihomo.yaml
+```
+
+停止静态服务：
+
+```bash
+./reality serve-stop
+```
+
+`mihomo.yaml` 包含 UUID 等访问凭据，因此静态服务不会默认监听公网。虽然可以在 `.env` 把 `CONFIG_BIND` 改成 `0.0.0.0`，但这会让任何能访问该端口的人读取配置，强烈不建议这样做。
+
 ## 管理命令
 
 ```bash
@@ -59,6 +105,9 @@ smux:
 ./reality show         # 输出完整 Mihomo 配置（包含客户端凭据）
 ./reality proxy        # 输出节点 YAML
 ./reality uri          # 输出分享链接
+./reality export       # 导出 Clash/Mihomo 文件
+./reality serve        # 启动回环地址上的静态配置服务
+./reality serve-stop   # 停止静态配置服务
 ./reality logs         # 查看日志
 ./reality restart      # 重启
 ./reality down         # 停止

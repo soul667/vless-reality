@@ -47,3 +47,48 @@ services:
       options:
         max-size: 10m
         max-file: "3"
+
+  config-server:
+    profiles:
+      - config
+    image: busybox:1.37.0@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
+    container_name: vless-reality-config
+    user: "${PUID:-1000}:${PGID:-1000}"
+    entrypoint:
+      - /bin/busybox
+      - httpd
+    command:
+      - -f
+      - -p
+      - "8080"
+      - -h
+      - /srv
+    ports:
+      - "${CONFIG_BIND:-127.0.0.1}:${CONFIG_PORT:-8088}:8080/tcp"
+    volumes:
+      - ./data/client:/srv:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 32
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - /bin/busybox
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1:8080/mihomo.yaml
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "2"

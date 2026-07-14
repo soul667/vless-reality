@@ -206,6 +206,40 @@ check_all() {
   docker run --rm --entrypoint /usr/local/bin/xray "$image" tls ping "$server_name"
 }
 
+export_configs() {
+  need_init
+  destination="${1:-$ROOT/export}"
+  mkdir -p "$destination"
+  chmod 0700 "$destination"
+  cp data/client/mihomo.yaml "$destination/mihomo.yaml"
+  cp data/client/proxy.yaml "$destination/proxy.yaml"
+  cp data/client/vless-uri.txt "$destination/vless-uri.txt"
+  chmod 0600 "$destination/mihomo.yaml" "$destination/proxy.yaml" "$destination/vless-uri.txt"
+  printf '已导出 Clash/Mihomo 配置到: %s\n' "$destination"
+}
+
+serve_configs() {
+  need_init
+  compose --profile config up -d config-server
+  bind=$(env_value CONFIG_BIND)
+  port=$(env_value CONFIG_PORT)
+  [ -n "$bind" ] || bind=127.0.0.1
+  [ -n "$port" ] || port=8088
+  compose --profile config ps config-server
+  printf '\n配置地址: http://127.0.0.1:%s/mihomo.yaml\n' "$port"
+  if [ "$bind" = '127.0.0.1' ] || [ "$bind" = 'localhost' ]; then
+    printf '远程 Windows 请先建立 SSH 隧道: ssh -N -L %s:127.0.0.1:%s 用户名@服务器\n' "$port" "$port"
+  else
+    printf '%s\n' '警告：CONFIG_BIND 不是回环地址，客户端访问凭据可能被公网或局域网中的其他人读取。' >&2
+  fi
+}
+
+stop_config_server() {
+  need_init
+  compose --profile config stop config-server
+  compose --profile config rm -f config-server
+}
+
 usage() {
   cat <<'EOF'
 用法: ./reality <命令>
@@ -220,6 +254,9 @@ usage() {
   show                        输出完整 Mihomo/Clash Verge 配置
   proxy                       输出仅包含 VLESS 节点的 YAML
   uri                         输出 VLESS 分享链接
+  export [DIR]                导出 Mihomo、节点和分享链接文件
+  serve                       启动只读静态配置服务（默认 127.0.0.1:8088）
+  serve-stop                  停止并删除静态配置服务
 EOF
 }
 
@@ -271,6 +308,18 @@ case "$command" in
     ;;
   uri)
     show_uri
+    ;;
+  export)
+    [ "$#" -le 1 ] || die '用法: ./reality export [目标目录]'
+    export_configs "$@"
+    ;;
+  serve)
+    [ "$#" -eq 0 ] || die '用法: ./reality serve'
+    serve_configs
+    ;;
+  serve-stop)
+    [ "$#" -eq 0 ] || die '用法: ./reality serve-stop'
+    stop_config_server
     ;;
   help|-h|--help)
     usage
