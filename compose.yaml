@@ -1,0 +1,49 @@
+name: vless-reality
+
+services:
+  xray:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        XRAY_IMAGE: "${XRAY_IMAGE:-ghcr.io/xtls/xray-core:26.3.27@sha256:592ec4d11f656db95598d01e76dbcc6e002d67360b96a5436500a938230f52c7}"
+    image: "${REALITY_IMAGE:-vless-reality:local}"
+    container_name: vless-reality
+    user: "${PUID:-1000}:${PGID:-1000}"
+    command:
+      - run
+      - -config
+      - /etc/xray/config.json
+    ports:
+      - "${REALITY_PORT:-443}:443/tcp"
+    volumes:
+      - ./data/server:/etc/xray:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    restart: unless-stopped
+    stop_grace_period: 10s
+    healthcheck:
+      test:
+        - CMD
+        - /usr/local/bin/xray
+        - run
+        - -test
+        - -config
+        - /etc/xray/config.json
+      interval: 60s
+      timeout: 10s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

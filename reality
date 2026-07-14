@@ -1,0 +1,282 @@
+#!/bin/sh
+set -eu
+umask 077
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$ROOT"
+
+DEFAULT_IMAGE='ghcr.io/xtls/xray-core:26.3.27@sha256:592ec4d11f656db95598d01e76dbcc6e002d67360b96a5436500a938230f52c7'
+
+die() {
+  printf '错误: %s\n' "$*" >&2
+  exit 1
+}
+
+compose() {
+  docker compose -f compose.yaml "$@"
+}
+
+env_value() {
+  key="$1"
+  file="${2:-.env}"
+  [ -f "$file" ] || return 0
+  awk -v key="$key" '
+    index($0, key "=") == 1 {
+      sub("^[^=]*=", "")
+      gsub(/^"|"$/, "")
+      print
+      exit
+    }
+  ' "$file"
+}
+
+set_env_value() {
+  file="$1"
+  key="$2"
+  value="$3"
+  tmp="$file.tmp.$$"
+  awk -v key="$key" -v value="$value" '
+    index($0, key "=") == 1 { print key "=" value; next }
+    { print }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+
+image_ref() {
+  image=$(env_value XRAY_IMAGE "${1:-.env}")
+  [ -n "$image" ] || image="$DEFAULT_IMAGE"
+  printf '%s' "$image"
+}
+
+need_init() {
+  [ -f .env ] || die '尚未初始化；先运行 ./reality init <公网IP或DDNS域名> [Reality伪装域名]'
+  [ -f data/server/config.json ] || die '服务端配置缺失，请重新初始化'
+  [ -f data/client/mihomo.yaml ] || die '客户端配置缺失，请重新初始化'
+}
+
+validate_endpoint() {
+  value="$1"
+  case "$value" in
+    ''|*://*|*/*|*' '*|*[!A-Za-z0-9._:-]*)
+      die '公网端点只能是 IP 或域名，不要带协议、端口、路径或空格'
+      ;;
+  esac
+}
+
+validate_server_name() {
+  value="$1"
+  case "$value" in
+    ''|*[!A-Za-z0-9.-]*)
+      die 'Reality 伪装域名只能是普通域名，不要带协议、端口或路径'
+      ;;
+  esac
+}
+
+render_template() {
+  template="$1"
+  output="$2"
+  uuid="$3"
+  private_key="$4"
+  public_key="$5"
+  short_id="$6"
+  endpoint="$7"
+  port="$8"
+  server_name="$9"
+
+  awk \
+    -v uuid="$uuid" \
+    -v private_key="$private_key" \
+    -v public_key="$public_key" \
+    -v short_id="$short_id" \
+    -v endpoint="$endpoint" \
+    -v port="$port" \
+    -v server_name="$server_name" '
+      {
+        gsub(/__UUID__/, uuid)
+        gsub(/__PRIVATE_KEY__/, private_key)
+        gsub(/__PUBLIC_KEY__/, public_key)
+        gsub(/__SHORT_ID__/, short_id)
+        gsub(/__ENDPOINT__/, endpoint)
+        gsub(/__PORT__/, port)
+        gsub(/__SERVER_NAME__/, server_name)
+        print
+      }
+    ' "$template" > "$output"
+  chmod 0600 "$output"
+}
+
+test_config_dir() {
+  config_dir="$1"
+  env_file="${2:-.env}"
+  image=$(image_ref "$env_file")
+  docker run --rm \
+    --user "$(id -u):$(id -g)" \
+    --read-only \
+    -v "$config_dir:/config:ro" \
+    --entrypoint /usr/local/bin/xray \
+    "$image" run -test -config /config/config.json
+}
+
+init_project() {
+  endpoint="${1:-}"
+  server_name="${2:-www.microsoft.com}"
+  port="${3:-443}"
+
+  [ -n "$endpoint" ] || die '用法: ./reality init <公网IP或DDNS域名> [Reality伪装域名] [外部端口]'
+  [ ! -e .env ] && [ ! -e data ] || die '.env 或 data 已存在；为防止覆盖密钥，已停止初始化'
+  validate_endpoint "$endpoint"
+  validate_server_name "$server_name"
+  case "$port" in
+    ''|*[!0-9]*) die '端口必须是 1 到 65535 的整数' ;;
+  esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die '端口必须是 1 到 65535 的整数'
+
+  tmp_dir="$ROOT/.init.$$"
+  mkdir -p "$tmp_dir/data/server" "$tmp_dir/data/client"
+  trap 'rm -rf "$tmp_dir"' 0
+  trap 'exit 1' 1 2 15
+
+  cp .env.example "$tmp_dir/env"
+  set_env_value "$tmp_dir/env" REALITY_ENDPOINT "$endpoint"
+  set_env_value "$tmp_dir/env" REALITY_PORT "$port"
+  set_env_value "$tmp_dir/env" REALITY_SERVER_NAME "$server_name"
+  set_env_value "$tmp_dir/env" PUID "$(id -u)"
+  set_env_value "$tmp_dir/env" PGID "$(id -g)"
+
+  image=$(image_ref "$tmp_dir/env")
+  printf '拉取/检查 Xray 官方镜像...\n'
+  docker pull "$image" >/dev/null
+
+  uuid=$(docker run --rm --entrypoint /usr/local/bin/xray "$image" uuid)
+  key_output=$(docker run --rm --entrypoint /usr/local/bin/xray "$image" x25519)
+  private_key=$(printf '%s\n' "$key_output" | awk -F': ' '/^PrivateKey:/ {print $2; exit}')
+  public_key=$(printf '%s\n' "$key_output" | awk -F': ' '/^Password \(PublicKey\):/ || /^PublicKey:/ {print $2; exit}')
+  short_id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+
+  [ -n "$uuid" ] || die 'UUID 生成失败'
+  [ -n "$private_key" ] || die 'Reality 私钥生成失败'
+  [ -n "$public_key" ] || die 'Reality 公钥生成失败'
+  [ "${#short_id}" -eq 16 ] || die 'short-id 生成失败'
+
+  render_template templates/server.json.tpl "$tmp_dir/data/server/config.json" \
+    "$uuid" "$private_key" "$public_key" "$short_id" "$endpoint" "$port" "$server_name"
+  render_template templates/mihomo.yaml.tpl "$tmp_dir/data/client/mihomo.yaml" \
+    "$uuid" "$private_key" "$public_key" "$short_id" "$endpoint" "$port" "$server_name"
+  render_template templates/proxy.yaml.tpl "$tmp_dir/data/client/proxy.yaml" \
+    "$uuid" "$private_key" "$public_key" "$short_id" "$endpoint" "$port" "$server_name"
+
+  case "$endpoint" in
+    *:*) uri_host="[$endpoint]" ;;
+    *) uri_host="$endpoint" ;;
+  esac
+  printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#Reality-Vision\n' \
+    "$uuid" "$uri_host" "$port" "$server_name" "$public_key" "$short_id" \
+    > "$tmp_dir/data/client/vless-uri.txt"
+  chmod 0600 "$tmp_dir/data/client/vless-uri.txt" "$tmp_dir/env"
+
+  printf '校验 Xray 服务端配置...\n'
+  test_config_dir "$tmp_dir/data/server" "$tmp_dir/env"
+
+  mv "$tmp_dir/data" "$ROOT/data"
+  mv "$tmp_dir/env" "$ROOT/.env"
+  chmod 0700 data data/server data/client
+  chmod 0600 .env data/server/config.json data/client/*
+
+  printf '\n初始化完成：%s:%s，Reality SNI: %s\n' "$endpoint" "$port" "$server_name"
+  printf '%s\n' '下一步：放行 TCP 端口后运行 ./reality up，再用 ./reality show 查看 Clash Verge 配置。'
+}
+
+show_client() {
+  need_init
+  cat data/client/mihomo.yaml
+}
+
+show_uri() {
+  need_init
+  cat data/client/vless-uri.txt
+}
+
+check_all() {
+  need_init
+  printf '%s\n' '检查 Xray 配置...'
+  test_config_dir "$ROOT/data/server"
+  server_name=$(env_value REALITY_SERVER_NAME)
+  image=$(image_ref)
+  printf '\n检查 Reality target 的 TLS 能力: %s\n' "$server_name"
+  docker run --rm --entrypoint /usr/local/bin/xray "$image" tls ping "$server_name"
+}
+
+usage() {
+  cat <<'EOF'
+用法: ./reality <命令>
+
+  init ENDPOINT [SNI] [PORT]  生成 UUID、Reality 密钥和客户端配置
+  up                          本地构建或拉取 GHCR 镜像并启动
+  down                        停止服务
+  restart                     重启服务
+  status                      查看状态
+  logs                        跟踪日志
+  check                       校验配置与 Reality target
+  show                        输出完整 Mihomo/Clash Verge 配置
+  proxy                       输出仅包含 VLESS 节点的 YAML
+  uri                         输出 VLESS 分享链接
+EOF
+}
+
+command="${1:-help}"
+shift || true
+
+case "$command" in
+  init)
+    init_project "$@"
+    ;;
+  up)
+    need_init
+    test_config_dir "$ROOT/data/server"
+    runtime_image=$(env_value REALITY_IMAGE)
+    if [ -n "$runtime_image" ] && [ "$runtime_image" != 'vless-reality:local' ]; then
+      compose pull xray
+      compose up -d --no-build
+    else
+      compose up -d --build
+    fi
+    compose ps
+    ;;
+  down)
+    need_init
+    compose down
+    ;;
+  restart)
+    need_init
+    compose restart
+    compose ps
+    ;;
+  status)
+    need_init
+    compose ps
+    ;;
+  logs)
+    need_init
+    compose logs -f --tail=100 xray
+    ;;
+  check)
+    check_all
+    ;;
+  show)
+    show_client
+    ;;
+  proxy)
+    need_init
+    cat data/client/proxy.yaml
+    ;;
+  uri)
+    show_uri
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
